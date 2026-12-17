@@ -97,15 +97,25 @@ function createMenuBridge(context) {
   const electron = context.electron;
   const { Menu, BrowserWindow, app } = electron;
   const helperPath = path.join(context.runtimeRoot, 'chatgpt-global-menu.py');
-  let itemIds = new WeakMap();
+  const itemIdsByPath = new Map();
   const itemsById = new Map();
   const windowsById = new Map();
   let nextItemId = 1;
   let child = null;
   let helperReady = false;
   let currentMenu = null;
+  let lastSentSignature = '';
   let syncTimer = null;
   let lineBuffer = '';
+
+  const itemIdForPath = (itemPath) => {
+    let id = itemIdsByPath.get(itemPath);
+    if (!id) {
+      id = nextItemId++;
+      itemIdsByPath.set(itemPath, id);
+    }
+    return id;
+  };
 
   const windowIdMap = () => {
     const windows = BrowserWindow?.getAllWindows?.() || [];
@@ -123,15 +133,13 @@ function createMenuBridge(context) {
     return result;
   };
 
-  const serializeItem = (item) => {
+  const serializeItem = (item, itemPath) => {
     if (!item || typeof item !== 'object') return null;
-    let id = itemIds.get(item);
-    if (!id) {
-      id = nextItemId++;
-      itemIds.set(item, id);
-    }
+    const id = itemIdForPath(itemPath);
     itemsById.set(id, item);
-    const children = item.submenu?.items?.map(serializeItem).filter(Boolean) || [];
+    const children = item.submenu?.items
+      ?.map((child, index) => serializeItem(child, `${itemPath}.${index}`))
+      .filter(Boolean) || [];
     const type = item.type === 'separator' ? 'separator'
       : item.type === 'checkbox' ? 'checkbox'
         : item.type === 'radio' ? 'radio' : 'normal';
@@ -184,11 +192,15 @@ function createMenuBridge(context) {
 
   const sync = () => {
     if (!child || !currentMenu) return;
-    const windows = windowIdMap();
-    itemIds = new WeakMap();
+    const windows = [...windowIdMap().keys()].sort((left, right) => left - right);
     itemsById.clear();
-    const itemTree = currentMenu.items?.map(serializeItem).filter(Boolean) || [];
-    send({ type: 'set-menu', menu: itemTree, windows: [...windows.keys()] });
+    const itemTree = currentMenu.items
+      ?.map((item, index) => serializeItem(item, String(index)))
+      .filter(Boolean) || [];
+    const signature = JSON.stringify({ menu: itemTree, windows });
+    if (signature === lastSentSignature) return;
+    lastSentSignature = signature;
+    send({ type: 'set-menu', menu: itemTree, windows });
     hideWindowMenus();
   };
 
@@ -230,6 +242,7 @@ function createMenuBridge(context) {
         const message = JSON.parse(line);
         if (message.event === 'ready') {
           helperReady = true;
+          lastSentSignature = '';
           diagnostic(context, 'GLib DBusMenu helper is ready');
           hideWindowMenus();
           sync();
@@ -260,6 +273,7 @@ function createMenuBridge(context) {
         restoreWindowMenus();
         child = null;
         helperReady = false;
+        lastSentSignature = '';
       });
       diagnostic(context, 'started GLib DBusMenu helper');
     } catch (error) {
@@ -273,9 +287,14 @@ function createMenuBridge(context) {
       const windowId = nativeWindowId(window);
       if (windowId != null) {
         windowsById.delete(windowId);
+        lastSentSignature = '';
         send({ type: 'remove-window', window_id: windowId });
       }
     });
+    for (const eventName of ['ready-to-show', 'show', 'focus']) {
+      window?.on?.(eventName, () => sync());
+    }
+    sync();
     scheduleSync();
   };
 
@@ -294,6 +313,7 @@ function createMenuBridge(context) {
     setMenu(menu) {
       currentMenu = menu || null;
       if (!currentMenu) {
+        lastSentSignature = '';
         if (child) send({ type: 'set-menu', menu: [], windows: [] });
         return;
       }
@@ -322,6 +342,33 @@ module.exports = {
       return;
     }
     if (Menu.setApplicationMenu[PATCH_MARKER]) return;
+
+    const CurrentBrowserWindow = context.electron.BrowserWindow;
+    if (typeof CurrentBrowserWindow === 'function') {
+      // Plasma's Global Menu applet drops the menu while an X11 dialog is
+      // modal or transient. Detach those dialogs from their parent before the
+      // native window is created so KWin treats them as ordinary windows.
+      const dialogAwareBrowserWindow = new Proxy(CurrentBrowserWindow, {
+        construct(target, argumentsList, newTarget) {
+          const originalOptions = argumentsList[0];
+          if (originalOptions && typeof originalOptions === 'object'
+            && (originalOptions.parent || originalOptions.modal === true)) {
+            diagnostic(context, `detaching dialog window title=${originalOptions.title || 'unknown'} parent=${Boolean(originalOptions.parent)} modal=${Boolean(originalOptions.modal)}`);
+            const options = { ...originalOptions, __chatgptManagedDialog: true };
+            delete options.parent;
+            delete options.modal;
+            delete options.type;
+            return Reflect.construct(target, [options, ...argumentsList.slice(1)], newTarget);
+          }
+          return Reflect.construct(target, argumentsList, newTarget);
+        },
+      });
+      try {
+        context.electron.BrowserWindow = dialogAwareBrowserWindow;
+      } catch (error) {
+        diagnostic(context, `could not intercept BrowserWindow for dialogs: ${error.message}`);
+      }
+    }
 
     const bridge = createMenuBridge(context);
     const originalSetApplicationMenu = Menu.setApplicationMenu;

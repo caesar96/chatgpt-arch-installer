@@ -49,6 +49,7 @@ function diagnostic(context, message) {
 
 function shouldPatch(options) {
   if (!options || typeof options !== 'object') return false;
+  if (options.__chatgptManagedDialog === true) return false;
   if (options.transparent === true || options.modal === true || options.parent) return false;
   if (typeof options.type === 'string' && UTILITY_TYPES.has(options.type)) return false;
   if (options.show === false && (!options.width || !options.height)) return false;
@@ -269,6 +270,12 @@ function replaceBrowserWindow(electron, BrowserWindow, context) {
   const PatchedBrowserWindow = new Proxy(BrowserWindow, {
     construct(target, argumentsList, newTarget) {
       const originalOptions = argumentsList[0];
+      if (originalOptions && typeof originalOptions === 'object'
+        && originalOptions.__chatgptManagedDialog === true) {
+        const options = { ...originalOptions };
+        delete options.__chatgptManagedDialog;
+        return Reflect.construct(target, [options, ...argumentsList.slice(1)], newTarget);
+      }
       if (!shouldPatch(originalOptions)) {
         return Reflect.construct(target, argumentsList, newTarget);
       }
