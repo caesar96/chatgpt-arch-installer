@@ -21,8 +21,10 @@ not use `dpkg`, `apt`, AUR build scripts, `sudo`, or system package databases.
   through a separate, opt-in `global-menu` patch.
 - Provides themed `Help -> Check for Updates...` and native-decoration toggle
   items.
-- Treats the downloaded application, including `app.asar`, as immutable vendor
-  code. All patches live in the installed launcher/runtime layer.
+- Treats the downloaded application payload, including `app.asar`, as
+  immutable vendor code. The installer only enables Electron's Node options
+  fuse in the extracted executable so the external preload can load; all
+  patches live in the installed launcher/runtime layer.
 
 ## Requirements
 
@@ -328,8 +330,11 @@ required payload files, and dynamic dependencies before replacing an existing
 payload. Payload replacement is transactional: if extraction or support-file
 installation fails, the previous payload is restored and temporary package
 files are removed. Preserved user data is not part of the replacement
-transaction. Debian maintainer scripts are never executed. The vendor payload,
-including `app.asar`, is never modified by this project.
+transaction. Debian maintainer scripts are never executed. The vendor
+application payload, including `app.asar`, is never modified by this project.
+The only binary change is enabling Electron's `EnableNodeOptionsEnvironmentVariable`
+fuse in the extracted executable so the external `NODE_OPTIONS` patch loader
+can run; this is applied on every install and staged update.
 
 ## Limitations
 

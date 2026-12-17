@@ -103,7 +103,7 @@ check_architecture() {
 
 require_host_tools() {
   missing_tools=
-  for tool in curl ar tar xz mktemp ldd ldconfig awk sort sed tr readlink cp chmod mkdir mv ln dirname basename id uname pwd rm rmdir ls cat date dd wc xdg-open xdg-mime; do
+  for tool in curl ar tar xz mktemp ldd ldconfig grep od awk sort sed tr readlink cp chmod mkdir mv ln dirname basename id uname pwd rm rmdir ls cat date dd wc xdg-open xdg-mime; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       missing_tools="$missing_tools $tool"
     fi
@@ -683,6 +683,39 @@ make_runtime_executables() {
   done
 }
 
+enable_external_patch_loader_fuse() {
+  binary=$1
+  [ -x "$binary" ] || die "ChatGPT executable is missing: $binary"
+  fuse_sentinel='dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX'
+  fuse_offset=$(LC_ALL=C grep -abo -m 1 -F "$fuse_sentinel" "$binary" 2>/dev/null \
+    | awk -F: 'NR == 1 {print $1}')
+  [ -n "$fuse_offset" ] || die "could not locate Electron fuse metadata in $binary"
+  fuse_header=$(od -An -tu1 -j $((fuse_offset + 32)) -N 2 "$binary" 2>/dev/null \
+    | awk 'NR == 1 {print $1 " " $2}')
+  fuse_version=${fuse_header%% *}
+  fuse_count=${fuse_header##* }
+  [ "$fuse_version" = 1 ] || die "unsupported Electron fuse version in $binary"
+  case "$fuse_count" in
+    ''|*[!0-9]*) die "invalid Electron fuse table in $binary" ;;
+  esac
+  [ "$fuse_count" -ge 3 ] || die "incomplete Electron fuse table in $binary"
+  # Fuse index 2 is EnableNodeOptionsEnvironmentVariable; the state table
+  # starts after the 32-byte sentinel, version byte, and count byte.
+  fuse_state_offset=$((fuse_offset + 36))
+  fuse_state=$(od -An -tu1 -j "$fuse_state_offset" -N 1 "$binary" 2>/dev/null \
+    | awk 'NR == 1 {print $1}')
+  case "$fuse_state" in
+    49) return 0 ;;
+    48) ;;
+    *) die "unexpected Electron Node options fuse state in $binary" ;;
+  esac
+  printf '1' | dd of="$binary" bs=1 seek="$fuse_state_offset" conv=notrunc status=none 2>/dev/null \
+    || die "could not enable the Electron Node options fuse in $binary"
+  fuse_state=$(od -An -tu1 -j "$fuse_state_offset" -N 1 "$binary" 2>/dev/null \
+    | awk 'NR == 1 {print $1}')
+  [ "$fuse_state" = 49 ] || die "could not verify the Electron Node options fuse in $binary"
+}
+
 write_run_launcher() {
   launcher_path=$1
   printf '%s\n' \
@@ -1156,6 +1189,7 @@ prepare_package_payload() {
   mkdir "$EXTRACTED_PATH"
   extract_data || die 'could not extract the package'
   make_runtime_executables "$EXTRACTED_PATH"
+  enable_external_patch_loader_fuse "$EXTRACTED_PATH/usr/lib/chatgpt/ChatGPT"
   check_runtime_dependencies_at "$EXTRACTED_PATH" \
     || die 'the downloaded package cannot run with the current host libraries'
   [ -x "$EXTRACTED_PATH/usr/lib/chatgpt/ChatGPT" ] \
